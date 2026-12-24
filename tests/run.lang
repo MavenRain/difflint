@@ -1,0 +1,73 @@
+-- Tests for difflint. Each fixture case compares the full report text and the exit code.
+-- Usage, from the repository root: langc run tests/run.lang main [REPO_ROOT]
+-- A failed case prints FAIL and its name. The last line is PASS and the number of passed cases.
+
+import "../difflint.lang" (Finding, Fault, Request, namesArtifact, countsBytes, declaredNames, lintDiff, renderReport, renderFragment, exitOfFindings, natEqB, parseArgs, difflint)
+
+-- These laws hold at check time, before a test runs.
+def printIsNotPr : Path Bool (namesArtifact "print_bytes") false := refl
+
+def prefixIsNotPr : Path Bool (namesArtifact "prefix_len") false := refl
+
+def prEndsAName : Path Bool (namesArtifact "matches_PR") true := refl
+
+def bytesNeedsASuffix : Path Bool (countsBytes "bytes_read") false := refl
+
+def Case : Type 0 := Prod Text (Script Bool)
+
+def say : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def failed : Script Bool := scriptPure Bool false
+
+def holds : Bool -> Script Bool := fun (b : Bool) => scriptPure Bool b
+
+def readCap : Nat := 65536
+
+def withText : Text -> (Text -> Bool) -> Script Bool := fun (path : Text) (test : Text -> Bool) => option failed (fun (fp : FsPath) => scriptBind (Capped FsErr Bytes) Bool (fsRead fp readCap) (fun (c : Capped FsErr Bytes) => fold (fun (raw : Bytes) => holds (option false test (bytesToText raw))) failed (fun (_ : FsErr) => failed) c)) (fsPath (textToBytes path))
+
+def onFindings : (List Finding -> Bool) -> Text -> Bool := fun (test : List Finding -> Bool) (diff : Text) => resultCase Fault (List Finding) Bool (fun (_ : Fault) => false) test (lintDiff diff)
+
+def refused : Text -> Bool := fun (diff : Text) => resultCase Fault (List Finding) Bool (fun (_ : Fault) => true) (fun (_ : List Finding) => false) (lintDiff diff)
+
+def codeIs : Nat -> ExitCode -> Bool := fun (n : Nat) (code : ExitCode) => natEqB (exitCodeNat code) n
+
+def reportIs : Nat -> Text -> List Finding -> Bool := fun (code : Nat) (report : Text) (fs : List Finding) => boolAnd (textEq (renderReport fs) report) (codeIs code (exitOfFindings fs))
+
+def fixturePath : Text -> Text -> Text := fun (root name : Text) => "{root}/tests/fixtures/{name}.diff"
+
+def fixtureCase : Text -> Text -> Nat -> Text -> Case := fun (root name : Text) (code : Nat) (report : Text) => pair name (withText (fixturePath root name) (onFindings (reportIs code report)))
+
+def cleanFragment : Text := "def forbiddenTestNames : Nat := 0\ndef unlabeledByteItems : Nat := 0\nlaw def noForbiddenTestNames : Path Nat forbiddenTestNames 0 := refl\nlaw def noUnlabeledByteItems : Path Nat unlabeledByteItems 0 := refl\n"
+
+def mixedFragment : Text := "def forbiddenTestNames : Nat := 5\ndef unlabeledByteItems : Nat := 3\nlaw def noForbiddenTestNames : Path Nat forbiddenTestNames 0 := refl\nlaw def noUnlabeledByteItems : Path Nat unlabeledByteItems 0 := refl\n"
+
+def fragmentCase : Text -> Text -> Text -> Case := fun (root name fragment : Text) => pair "{name}-fragment" (withText (fixturePath root name) (onFindings (fun (fs : List Finding) => textEq (renderFragment fs) fragment)))
+
+-- Runs the whole command with --emit in a temporary directory and reads the file back.
+def emitRun : Text -> Text -> Script Bool := fun (root out : Text) => scriptBind ExitCode Bool (difflint [textToBytes (fixturePath root "clean"), b"--emit", textToBytes out]) (fun (code : ExitCode) => boolIf (codeIs 0 code) (withText out (textEq cleanFragment)) failed)
+
+def emitCase : Text -> Case := fun (root : Text) => pair "emit-writes-the-file" (scriptBind (Result FsErr FsPath) Bool fsTempdir (fun (r : Result FsErr FsPath) => resultCase FsErr FsPath (Script Bool) (fun (_ : FsErr) => failed) (fun (dir : FsPath) => option failed (fun (d : Text) => emitRun root "{d}/out.lang") (bytesToText (fsPathBytes dir))) r))
+
+def accepts : List Bytes -> Bool := fun (args : List Bytes) => option false (fun (_ : Request) => true) (parseArgs args)
+
+def acceptedForms : List (List Bytes) := [[b"x.diff"], [b"x.diff", b"--emit", b"o.lang"], [b"--git", b"r", b"--cached"], [b"--git", b"r", b"A..B", b"--emit", b"o.lang"]]
+
+def refusedForms : List (List Bytes) := [[], [b"--git"], [b"--git", b"r"], [b"a", b"b", b"c"]]
+
+def argsCase : Case := pair "argument-forms" (holds (boolAnd (natEqB (listLen (filter accepts acceptedForms)) 4) (natEqB (listLen (filter accepts refusedForms)) 0)))
+
+def namesCase : Case := pair "no-names-in-types" (holds (natEqB (listLen (declaredNames "let p: (*const law_bytes, &'static law_bytes, fn(u8)) = q;")) 0))
+
+def cases : Text -> List Case := fun (root : Text) => ([fixtureCase root "artifact-names" 1 "tests/auth.rs:11 L1 LAW_ORDER\ntests/auth.rs:14 L1 auth_table_matches_the_laws\ndifflint: 2 findings\n", fixtureCase root "bytes-labeled" 0 "difflint: 0 findings\n", fixtureCase root "bytes-unlabeled" 1 "src/signature.rs:23 L2 signature_bytes\ndifflint: 1 findings\n", fixtureCase root "print-bytes" 0 "difflint: 0 findings\n", fixtureCase root "removed-between" 1 "src/limits.rs:4 L1 FIRST_LAW\nsrc/limits.rs:6 L1 matches_pr_text\ndifflint: 2 findings\n", fixtureCase root "clean" 0 "difflint: 0 findings\n", fixtureCase root "window" 1 "src/sizes.rs:19 L2 FAR_BYTES\nsrc/sizes.rs:32 L2 NEXT_BYTES\ndifflint: 2 findings\n", fixtureCase root "mixed" 1 "src/a.rs:6 L1 pr_table\nsrc/a.rs:7 L1 AFTER_PR\nsrc/a.rs:8 L1 discussion_1947\nsrc/a.rs:10 L2 read_BYTES\nsrc/a.rs:11 L1 a_law\nsrc/a.rs:11 L2 b_bytes\nsrc/b.rs:5 L1 LAWS\nsrc/b.rs:6 L2 SIZE_BYTES\ndifflint: 8 findings\n", fragmentCase root "clean" cleanFragment, fragmentCase root "mixed" mixedFragment, emitCase root, argsCase, namesCase, pair "combined-diff-refused" (holds (refused "diff --cc a.rs\n@@@ -1,1 -1,1 +1,1 @@@\n++fn a() \{}\n")), pair "bad-hunk-header-refused" (holds (refused "+++ b/a.rs\n@@ nonsense @@\n+fn a() \{}\n"))])
+
+def countCase : Case -> Script Int -> Script Int := fun (c : Case) (next : Script Int) => scriptBind Bool Int (second c) (fun (ok : Bool) => boolIf ok (scriptMap Int Int (intAdd 1) next) (scriptBind Unit Int (say "FAIL {first c}") (fun (_ : Unit) => next)))
+
+def finish : Nat -> Int -> Script ExitCode := fun (total : Nat) (passed : Int) => scriptBind Unit ExitCode (say "PASS {intToText passed}") (fun (_ : Unit) => scriptPure ExitCode (boolIf (intEq passed (natToInt total)) (exitCodeOf 0) (exitCodeOf 1)))
+
+def runCases : List Case -> Script ExitCode := fun (cs : List Case) => scriptBind Int ExitCode (fold countCase (scriptPure Int 0) cs) (finish (listLen cs))
+
+def rootOf : List Bytes -> Text := fun (args : List Bytes) => option "." (fun (b : Bytes) => option "." (fun (t : Text) => t) (bytesToText b)) (listGet args 0)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def main : Entry := entryOf 67108864 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => runCases (cases (rootOf args)))) onInt

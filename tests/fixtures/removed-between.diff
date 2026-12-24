@@ -1,0 +1,12 @@
+diff --git a/src/limits.rs b/src/limits.rs
+index 1111111..2222222 100644
+--- a/src/limits.rs
++++ b/src/limits.rs
+@@ -3,4 +3,5 @@ mod tests {
+     use super::*;
++    const FIRST_LAW: u8 = 1;
+-    const OLD_LAW: u8 = 0;
+-    const OLDER_LAW: u8 = 0;
++    const LIMIT: u8 = 2;
++    fn matches_pr_text() {}
+ }

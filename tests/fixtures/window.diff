@@ -1,0 +1,19 @@
+diff --git a/src/sizes.rs b/src/sizes.rs
+index 1111111..2222222 100644
+--- a/src/sizes.rs
++++ b/src/sizes.rs
+@@ -1,0 +2,4 @@
++// Raw size.
++
++
++const NEAR_BYTES: usize = 1;
+@@ -10,0 +15,5 @@
++// Encoded size.
++
++
++
++const FAR_BYTES: usize = 2;
+@@ -20,0 +30 @@
++// RLP size.
+@@ -21,0 +32 @@
++const NEXT_BYTES: usize = 3;

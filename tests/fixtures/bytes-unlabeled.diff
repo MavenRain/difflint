@@ -1,0 +1,10 @@
+diff --git a/src/signature.rs b/src/signature.rs
+index 1111111..2222222 100644
+--- a/src/signature.rs
++++ b/src/signature.rs
+@@ -20,0 +21,5 @@ impl Signature {
++    /// Length of the signature.
++    #[must_use]
++    pub const fn signature_bytes() -> usize {
++        64
++    }

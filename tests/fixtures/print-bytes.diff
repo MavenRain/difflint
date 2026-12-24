@@ -1,0 +1,9 @@
+diff --git a/src/debug.rs b/src/debug.rs
+index 1111111..2222222 100644
+--- a/src/debug.rs
++++ b/src/debug.rs
+@@ -5,0 +6,4 @@ use core::fmt;
++/// Prints the raw input.
++pub fn print_bytes(input: &[u8]) {
++    println!("{input:?}");
++}

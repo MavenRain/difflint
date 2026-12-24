@@ -1,0 +1,240 @@
+-- difflint: two lints over the added lines of a unified diff.
+-- L1 finds fn, const and static names tied to an external artifact (law, laws, pr, discussion).
+-- L2 finds fn, const and static names that end in _bytes or _BYTES with no encoding word nearby.
+-- Usage: langc run difflint.lang main DIFF [--emit OUT.lang]
+--        langc run difflint.lang main --git REPO RANGE_OR_FLAG [--emit OUT.lang]
+-- Exit codes: 0 no findings, 1 findings, 2 the lint could not run.
+-- langc itself exits 125 when a very large diff needs more steps than it permits.
+
+def DiffPath : Type 0 := Text
+
+def LineNo : Type 0 := Int
+
+def Ident : Type 0 := Text
+
+def Fault : Type 0 := Text
+
+-- The left arm is L1 and the right arm is L2.
+def Lint : Type 0 := Sum Unit Unit
+
+def Finding : Type 0 := Prod (Prod DiffPath LineNo) (Prod Lint Ident)
+
+def lintL1 : Lint := inl unit
+
+def lintL2 : Lint := inr unit
+
+-- Small total helpers.
+def natEqB : Nat -> Nat -> Bool := fun (a b : Nat) => intEq (natToInt a) (natToInt b)
+
+def anyOf : (A : Type 0) -> (A -> Bool) -> List A -> Bool := fun (A : Type 0) (test : A -> Bool) (xs : List A) => fold (fun (x : A) (hit : Bool) => boolOr (test x) hit) false xs
+
+-- The core list fold runs from the last item. This fold runs from the first item.
+def foldLeft : (A B : Type 0) -> (B -> A -> B) -> B -> List A -> B := fun (A B : Type 0) (step : B -> A -> B) (init : B) (xs : List A) => second (fold (fun (st : Prod Int B) => pair (intAdd (first st) 1) (option (second st) (fun (i : Nat) => option (second st) (fun (x : A) => step (second st) x) (listGet xs i)) (intToNat (first st)))) (pair 0 init) (listLen xs))
+
+def dropChars : Nat -> Text -> Text := fun (n : Nat) (t : Text) => textSlice t n (textLen t)
+
+def firstPart : List Text -> Text := fun (parts : List Text) => option "" (fun (t : Text) => t) (listGet parts 0)
+
+-- Declarations: the code part of a line, then each declared name in it.
+def quoted : Pattern Unit := skipThen (literal "\"") (skipThen (zeroOrMore (or (skipThen (literal "\\") anyChar) (anyCharExcept (oneOf "\"\\")))) (literal "\""))
+
+def commentMark : Pattern Unit := or (literal "//") (literal "/*")
+
+def codePart : Text -> Text := fun (line : Text) => firstPart (patSplit commentMark (patReplaceAll quoted (fun (_ : Unit) => "\"\"") (textReplace "'\"'" "' '" line)))
+
+def blanks : Pattern (List Unit) := oneOrMore (oneOf " \t")
+
+def declKeyword : Pattern Unit := or (literal "fn") (or (literal "const") (literal "static"))
+
+-- After const, these words continue a function header: the name comes later.
+def fnQualifier : Pattern Unit := or (literal "fn") (or (literal "unsafe") (or (literal "async") (literal "extern")))
+
+def bindingMode : Pattern Unit := or (literal "mut") (literal "ref")
+
+def identifier : Pattern Ident := matched (skipThen (or letter (literal "_")) (zeroOrMore wordChar))
+
+-- The first test keeps out the types *const T and &'static T.
+def declaration : Pattern Ident := skipThen (notBehind (oneOf "*'")) (skipThen wordBoundary (skipThen declKeyword (skipThen blanks (skipThen (notAhead (skipThen fnQualifier wordBoundary)) (skipThen (optional (skipThen bindingMode blanks)) identifier)))))
+
+def declaredNames : Text -> List Ident := fun (line : Text) => map (fun (f : Found Ident) => foundValue f) (patFindAll declaration (codePart line))
+
+-- The two lint rules.
+def artifactWords : List Text := ["law", "laws", "pr"]
+
+def isArtifactWord : Text -> Bool := fun (word : Text) => anyOf Text (textEq word) artifactWords
+
+def namesArtifact : Ident -> Bool := fun (name : Ident) => (fun (low : Text) => boolOr (patContains (literal "discussion") low) (anyOf Text isArtifactWord (textSplit "_" low))) (textLower name)
+
+def countsBytes : Ident -> Bool := fun (name : Ident) => boolOr (textEndsWith "_bytes" name) (textEndsWith "_BYTES" name)
+
+def encodingWord : Pattern Unit := ignoreCase (or (literal "raw") (or (literal "encoded") (literal "rlp")))
+
+def statesEncoding : Text -> Bool := fun (line : Text) => patContains encodingWord line
+
+def findingIf : Bool -> Finding -> List Finding := fun (hit : Bool) (f : Finding) => boolIf hit [f] []
+
+def lintName : Prod DiffPath LineNo -> Bool -> Ident -> List Finding := fun (at : Prod DiffPath LineNo) (labeled : Bool) (name : Ident) => listAppend (findingIf (namesArtifact name) (pair at (pair lintL1 name))) (findingIf (boolAnd (countsBytes name) (boolNot labeled)) (pair at (pair lintL2 name)))
+
+def lintLine : Prod DiffPath LineNo -> Bool -> Text -> List Finding := fun (at : Prod DiffPath LineNo) (labeled : Bool) (content : Text) => fold (fun (name : Ident) (rest : List Finding) => listAppend (lintName at labeled name) rest) [] (declaredNames content)
+
+-- One hunk. Unread holds the old and new line counts that the hunk header still promises.
+def Unread : Type 0 := Prod Int Int
+
+-- For each of the last three added lines, newest first: does it state an encoding?
+def EncodingWindow : Type 0 := Prod Bool (Prod Bool Bool)
+
+-- The new-file line and the unread counts, the window, the path of the next file, the findings.
+def Walk : Type 0 := Prod (Prod LineNo Unread) (Prod EncodingWindow (Prod (Option DiffPath) (List Finding)))
+
+def LineStep : Type 0 := DiffPath -> Walk -> Text -> Walk
+
+def walkLine : Walk -> LineNo := fun (w : Walk) => first (first w)
+
+def walkUnread : Walk -> Unread := fun (w : Walk) => second (first w)
+
+def walkWindow : Walk -> EncodingWindow := fun (w : Walk) => first (second w)
+
+def walkNextPath : Walk -> Option DiffPath := fun (w : Walk) => first (second (second w))
+
+def walkFindings : Walk -> List Finding := fun (w : Walk) => second (second (second w))
+
+def emptyWindow : EncodingWindow := pair false (pair false false)
+
+def windowStates : EncodingWindow -> Bool := fun (win : EncodingWindow) => boolOr (first win) (boolOr (first (second win)) (second (second win)))
+
+def windowPush : Bool -> EncodingWindow -> EncodingWindow := fun (states : Bool) (win : EncodingWindow) => pair states (pair (first win) (first (second win)))
+
+def readOld : Walk -> Walk := fun (w : Walk) => pair (pair (walkLine w) (pair (intSub (first (walkUnread w)) 1) (second (walkUnread w)))) (second w)
+
+def readNew : Walk -> Walk := fun (w : Walk) => pair (pair (intAdd (walkLine w) 1) (pair (first (walkUnread w)) (intSub (second (walkUnread w)) 1))) (second w)
+
+def inHunk : Walk -> Bool := fun (w : Walk) => boolOr (intLt 0 (first (walkUnread w))) (intLt 0 (second (walkUnread w)))
+
+def judgeAdded : DiffPath -> Walk -> Text -> Bool -> Walk := fun (path : DiffPath) (w : Walk) (content : Text) (states : Bool) => pair (first w) (pair (windowPush states (walkWindow w)) (pair (walkNextPath w) (listAppend (walkFindings w) (lintLine (pair path (walkLine w)) (boolOr states (windowStates (walkWindow w))) content))))
+
+def addedLine : LineStep := fun (path : DiffPath) (w : Walk) (line : Text) => (fun (content : Text) => readNew (judgeAdded path w content (statesEncoding content))) (dropChars 1 line)
+
+def uncountedLine : LineStep := fun (_ : DiffPath) (w : Walk) (_ : Text) => readNew w
+
+def removedLine : LineStep := fun (_ : DiffPath) (w : Walk) (_ : Text) => readOld w
+
+def markerLine : LineStep := fun (_ : DiffPath) (w : Walk) (_ : Text) => w
+
+def contextLine : LineStep := fun (_ : DiffPath) (w : Walk) (_ : Text) => readOld (readNew w)
+
+-- The first matching prefix selects the step.
+def hunkSteps : List (Prod Text LineStep) := [pair "++" uncountedLine, pair "+" addedLine, pair "-" removedLine, pair "\\" markerLine]
+
+def hunkStep : Text -> LineStep := fun (line : Text) => fold (fun (row : Prod Text LineStep) (other : LineStep) => boolIf (textStartsWith (first row) line) (second row) other) contextLine hunkSteps
+
+def dropPrefix : Text -> Text -> Text := fun (prefix t : Text) => boolIf (textStartsWith prefix t) (dropChars (textLen prefix) t) t
+
+def headerPath : Text -> DiffPath := fun (line : Text) => dropPrefix "b/" (textTrim (firstPart (textSplit "\t" (dropPrefix "+++ " line))))
+
+def outsideLine : LineStep := fun (_ : DiffPath) (w : Walk) (line : Text) => boolIf (textStartsWith "+++ " line) (pair (first w) (pair (walkWindow w) (pair (some (headerPath line)) (walkFindings w)))) w
+
+def walkStep : DiffPath -> Walk -> Text -> Walk := fun (path : DiffPath) (w : Walk) (line : Text) => boolIf (inHunk w) (hunkStep line) outsideLine path w line
+
+-- Hunk headers: -a,b +c,d @@ with each count optional.
+def LineRange : Type 0 := Prod Int (Option Int)
+
+def lineNumber : Pattern Int := patMap (fun (t : Text) => option 0 (fun (n : Int) => n) (textToInt t)) (matched (oneOrMore digit))
+
+def lineRange : Pattern LineRange := then lineNumber (optional (skipThen (literal ",") lineNumber))
+
+def hunkHeader : Pattern (Prod LineRange LineRange) := thenSkip (then (skipThen (literal "-") lineRange) (skipThen (literal " +") lineRange)) (skipThen (literal " @@") (skipThen (zeroOrMore notNewline) (optional (literal "\n"))))
+
+def rangeCount : LineRange -> Int := fun (r : LineRange) => option 1 (fun (n : Int) => n) (second r)
+
+def openWalk : Prod LineRange LineRange -> List Finding -> Walk := fun (h : Prod LineRange LineRange) (found : List Finding) => pair (pair (first (second h)) (pair (rangeCount (first h)) (rangeCount (second h)))) (pair emptyWindow (pair none found))
+
+-- The whole diff. Lines after a hunk are the headers of the next file.
+def ScanState : Type 0 := Prod DiffPath (List Finding)
+
+def closeWalk : DiffPath -> Walk -> ScanState := fun (path : DiffPath) (w : Walk) => pair (option path (fun (p : DiffPath) => p) (walkNextPath w)) (walkFindings w)
+
+def lintHunk : ScanState -> Prod LineRange LineRange -> Text -> ScanState := fun (st : ScanState) (h : Prod LineRange LineRange) (body : Text) => closeWalk (first st) (foldLeft Text Walk (walkStep (first st)) (openWalk h (second st)) (textSplit "\n" body))
+
+def scanHunk : ScanState -> Text -> Result Fault ScanState := fun (st : ScanState) (piece : Text) => option (resErr Fault ScanState "a hunk header is not of the form @@ -a,b +c,d @@") (fun (h : Found (Prod LineRange LineRange)) => resOk Fault ScanState (lintHunk st (foundValue h) (dropChars (foundEnd h) piece))) (patMatchPrefix hunkHeader piece)
+
+def scanStep : Result Fault ScanState -> Text -> Result Fault ScanState := fun (acc : Result Fault ScanState) (piece : Text) => resultCase Fault ScanState (Result Fault ScanState) (fun (f : Fault) => resErr Fault ScanState f) (fun (st : ScanState) => scanHunk st piece) acc
+
+-- An empty first hunk owns the lines before the first real hunk. No content line starts with @.
+def scanDiff : Text -> Result Fault ScanState := fun (diff : Text) => foldLeft Text (Result Fault ScanState) scanStep (resOk Fault ScanState (pair "(no path)" [])) (textSplit "\n@@ " "-0,0 +0,0 @@\n{diff}")
+
+def lintDiff : Text -> Result Fault (List Finding) := fun (diff : Text) => boolIf (patContains (skipThen lineStart (literal "@@@ ")) diff) (resErr Fault (List Finding) "combined diffs (@@@ hunks) are not supported") (resultCase Fault ScanState (Result Fault (List Finding)) (fun (f : Fault) => resErr Fault (List Finding) f) (fun (st : ScanState) => resOk Fault (List Finding) (second st)) (scanDiff diff))
+
+-- Output text.
+def lintLabel : Lint -> Text := fun (l : Lint) => either (fun (_ : Unit) => "L1") (fun (_ : Unit) => "L2") l
+
+def isL1 : Finding -> Bool := fun (f : Finding) => either (fun (_ : Unit) => true) (fun (_ : Unit) => false) (first (second f))
+
+def renderFinding : Finding -> Text := fun (f : Finding) => "{first (first f)}:{intToText (second (first f))} {lintLabel (first (second f))} {second (second f)}\n"
+
+def countText : List Finding -> Text := fun (fs : List Finding) => intToText (natToInt (listLen fs))
+
+def renderReport : List Finding -> Text := fun (fs : List Finding) => "{textJoin "" (map renderFinding fs)}difflint: {countText fs} findings\n"
+
+def renderFragment : List Finding -> Text := fun (fs : List Finding) => "def forbiddenTestNames : Nat := {countText (filter isL1 fs)}\ndef unlabeledByteItems : Nat := {countText (filter (fun (f : Finding) => boolNot (isL1 f)) fs)}\nlaw def noForbiddenTestNames : Path Nat forbiddenTestNames 0 := refl\nlaw def noUnlabeledByteItems : Path Nat unlabeledByteItems 0 := refl\n"
+
+def exitOfFindings : List Finding -> ExitCode := fun (fs : List Finding) => boolIf (natEqB (listLen fs) 0) (exitCodeOf 0) (exitCodeOf 1)
+
+-- Effects. Each failure prints one line on stderr and exits 2.
+def refuse : Fault -> Script ExitCode := fun (f : Fault) => scriptBind (Result StdioErr Unit) ExitCode (writeStderr (textToBytes "difflint: {f}\n")) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode (exitCodeOf 2))
+
+def printReport : List Finding -> Script ExitCode := fun (fs : List Finding) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes (renderReport fs))) (fun (r : Result StdioErr Unit) => resultCase StdioErr Unit (Script ExitCode) (fun (_ : StdioErr) => refuse "cannot write the report") (fun (_ : Unit) => scriptPure ExitCode (exitOfFindings fs)) r)
+
+def emitThenPrint : List Finding -> Bytes -> Script ExitCode := fun (fs : List Finding) (out : Bytes) => option (refuse "bad --emit path") (fun (fp : FsPath) => scriptBind (Result FsErr Unit) ExitCode (fsWrite fp (textToBytes (renderFragment fs))) (fun (r : Result FsErr Unit) => resultCase FsErr Unit (Script ExitCode) (fun (_ : FsErr) => refuse "cannot write the --emit file") (fun (_ : Unit) => printReport fs) r)) (fsPath out)
+
+def publish : Option Bytes -> List Finding -> Script ExitCode := fun (emit : Option Bytes) (fs : List Finding) => option (printReport fs) (emitThenPrint fs) emit
+
+def judge : Option Bytes -> Bytes -> Script ExitCode := fun (emit : Option Bytes) (raw : Bytes) => option (refuse "the diff is not UTF-8") (fun (diff : Text) => resultCase Fault (List Finding) (Script ExitCode) refuse (publish emit) (lintDiff diff)) (bytesToText raw)
+
+def diffCap : Nat := 16777216
+
+def gitErrCap : Nat := 65536
+
+def twoMinutes : Duration := durationOf 120000000000
+
+def readDiffFile : Option Bytes -> Bytes -> Script ExitCode := fun (emit : Option Bytes) (path : Bytes) => option (refuse "bad diff path") (fun (fp : FsPath) => scriptBind (Capped FsErr Bytes) ExitCode (fsRead fp diffCap) (fun (c : Capped FsErr Bytes) => fold (judge emit) (refuse "the diff is over 16 MiB") (fun (_ : FsErr) => refuse "cannot read the diff") c)) (fsPath path)
+
+-- The prefix and color flags keep user git settings from changing the text that the parser reads.
+def gitArgv : Bytes -> Bytes -> List Bytes := fun (repo range : Bytes) => ([b"git", b"-C", repo, b"diff", b"-U0", b"--no-color", b"--no-ext-diff", b"--src-prefix=a/", b"--dst-prefix=b/", range])
+
+def gitFault : Bytes -> Script ExitCode := fun (err : Bytes) => refuse "git diff failed: {option "stderr is not UTF-8" textTrim (bytesToText err)}"
+
+def gitDone : Option Bytes -> Nat -> Bytes -> Bytes -> Script ExitCode := fun (emit : Option Bytes) (code : Nat) (out err : Bytes) => boolIf (natEqB code 0) (judge emit out) (gitFault err)
+
+def runGit : Option Bytes -> Prod Bytes Bytes -> Script ExitCode := fun (emit : Option Bytes) (target : Prod Bytes Bytes) => option (refuse "bad git arguments") (fun (sp : CmdSpec) => scriptBind ProcResult ExitCode (procRun sp b"") (fun (r : ProcResult) => fold (gitDone emit) (fun (_ : Nat) (_ _ : Bytes) => refuse "git diff was killed") (fun (_ : FsErr) => refuse "cannot start git") (fun (_ _ : Bytes) => refuse "git diff timed out") (refuse "the git diff is over 16 MiB") r)) (cmdSpec (gitArgv (first target) (second target)) twoMinutes diffCap gitErrCap)
+
+-- Arguments. The source is a diff file or a git repository with a range.
+def Source : Type 0 := Sum Bytes (Prod Bytes Bytes)
+
+def Request : Type 0 := Prod Source (Option Bytes)
+
+def usage : Fault := "usage: DIFF [--emit OUT.lang] | --git REPO RANGE_OR_FLAG [--emit OUT.lang]"
+
+def argAt : List Bytes -> Nat -> Bytes := fun (args : List Bytes) (i : Nat) => option b"" (fun (b : Bytes) => b) (listGet args i)
+
+def argIs : List Bytes -> Nat -> Bytes -> Bool := fun (args : List Bytes) (i : Nat) (word : Bytes) => bytesEq (argAt args i) word
+
+def sizeIs : List Bytes -> Nat -> Bool := fun (args : List Bytes) (n : Nat) => natEqB (listLen args) n
+
+def asksGit : List Bytes -> Bool := fun (args : List Bytes) => argIs args 0 b"--git"
+
+def fileSource : List Bytes -> Source := fun (args : List Bytes) => inl (argAt args 0)
+
+def gitSource : List Bytes -> Source := fun (args : List Bytes) => inr (pair (argAt args 1) (argAt args 2))
+
+def requestForm : Bool -> Source -> Option Bytes -> Prod Bool Request := fun (accepted : Bool) (source : Source) (emit : Option Bytes) => pair accepted (pair source emit)
+
+-- Each row is one accepted argument form: its test and its request.
+def requestForms : List Bytes -> List (Prod Bool Request) := fun (args : List Bytes) => ([requestForm (boolAnd (sizeIs args 1) (boolNot (asksGit args))) (fileSource args) none, requestForm (boolAnd (sizeIs args 3) (asksGit args)) (gitSource args) none, requestForm (boolAnd (sizeIs args 3) (argIs args 1 b"--emit")) (fileSource args) (some (argAt args 2)), requestForm (boolAnd (sizeIs args 5) (boolAnd (asksGit args) (argIs args 3 b"--emit"))) (gitSource args) (some (argAt args 4))])
+
+def parseArgs : List Bytes -> Option Request := fun (args : List Bytes) => fold (fun (row : Prod Bool Request) (other : Option Request) => boolIf (first row) (some (second row)) other) none (requestForms args)
+
+def difflint : List Bytes -> Script ExitCode := fun (args : List Bytes) => option (refuse usage) (fun (r : Request) => either (readDiffFile (second r)) (runGit (second r)) (first r)) (parseArgs args)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def main : Entry := entryOf 33554432 0 (scriptBind (List Bytes) ExitCode argv difflint) onInt

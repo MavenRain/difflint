@@ -1,0 +1,9 @@
+diff --git a/src/table.rs b/src/table.rs
+index 1111111..2222222 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -7,0 +8,4 @@ impl Table {
++    /// Returns the number of rows.
++    pub fn row_count(&self) -> usize {
++        self.rows.len()
++    }

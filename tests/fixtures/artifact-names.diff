@@ -1,0 +1,11 @@
+diff --git a/tests/auth.rs b/tests/auth.rs
+index 1111111..2222222 100644
+--- a/tests/auth.rs
++++ b/tests/auth.rs
+@@ -10,0 +11,6 @@ mod tests {
++    const LAW_ORDER: [u8; 2] = [1, 2];
++
++    #[test]
++    fn auth_table_matches_the_laws() {
++        assert_eq!(table(), LAW_ORDER);
++    }
